@@ -52,6 +52,23 @@ jobs:
         uses: actions/github-script@v8
         with:
           script: |
+            // ================= TEMPORARY SELF-TEST SCAFFOLD =================
+            // REVERT BEFORE MERGING. A pull request raised inside a personal
+            // fork has head.repo === base.repo, so the base-repository
+            // short-circuit below returns 'run' and the synchronize path is
+            // never reachable. Forcing the fork path makes it testable.
+            //
+            // Guarded on the owner, so this cannot weaken the gate on
+            // webex/webex-js-sdk even if it is merged by mistake.
+            const SELF_TEST = context.repo.owner !== 'webex';
+
+            if (SELF_TEST) {
+              core.warning(
+                `SELF-TEST SCAFFOLD ACTIVE on ${context.repo.owner}/${context.repo.repo}: ` +
+                  'treating this pull request as if it came from a fork.'
+              );
+            }
+            // ===============================================================
             // Decided in one expression so no early return can leave the output
             // unset, which the steps below would read as neither decision.
             const decision = (() => {
@@ -68,7 +85,8 @@ jobs:
               // Pushing to a branch on the base repository already requires
               // write access, so it needs no label. head.repo is null once a
               // fork is deleted, which is never the base repository.
-              if (pullRequest.head.repo?.full_name === pullRequest.base.repo.full_name) {
+              // SELF_TEST suppresses this branch; see the scaffold above.
+              if (!SELF_TEST && pullRequest.head.repo?.full_name === pullRequest.base.repo.full_name) {
                 core.info('Pull request branch is on the base repository.');
 
                 return 'run';
