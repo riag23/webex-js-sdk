@@ -74,7 +74,6 @@ jobs:
               );
             }
             // ===============================================================
-
             // Decided in one expression so no early return can leave the output
             // unset, which the steps below would read as neither decision.
             const decision = (() => {
@@ -147,35 +146,8 @@ jobs:
         continue-on-error: true
         uses: actions/github-script@v8
         with:
-          # TEMPORARY SELF-TEST SCAFFOLD -- REVERT BEFORE MERGING. Restore this
-          # to ${{ secrets.ORG_READ_TOKEN }}. The fallback exists only because
-          # the secret is undefined on a personal fork, and github-script treats
-          # github-token as required, so the step would fail to start before the
-          # override below could run.
-          github-token: ${{ secrets.ORG_READ_TOKEN || github.token }}
+          github-token: ${{ secrets.ORG_READ_TOKEN }}
           script: |
-            // ================= TEMPORARY SELF-TEST SCAFFOLD =================
-            // REVERT BEFORE MERGING. ORG_READ_TOKEN does not exist on a
-            // personal fork and @webex/web-sdk is not readable from one, so the
-            // real lookup cannot run. Report a verdict directly instead.
-            //
-            // Flip SELF_TEST_KEEP_LABEL to false to exercise the removal path.
-            //
-            // Guarded on the owner, so this cannot weaken the gate on
-            // webex/webex-js-sdk even if it is merged by mistake.
-            const SELF_TEST_KEEP_LABEL = true;
-
-            if (context.repo.owner !== 'webex') {
-              core.warning(
-                'SELF-TEST SCAFFOLD ACTIVE: skipping the @webex/web-sdk lookup and reporting the pusher as ' +
-                  `${SELF_TEST_KEEP_LABEL ? 'an active member' : 'a non-member'}.`
-              );
-              core.setOutput('keep_label', SELF_TEST_KEEP_LABEL);
-
-              return;
-            }
-            // ===============================================================
-
             const org = 'webex';
             const team_slug = 'web-sdk';
 
