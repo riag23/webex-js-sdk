@@ -29,6 +29,8 @@ import {
   WellnessBreakEvent,
   WellnessBreakNotificationAction,
   WELLNESS_BREAK_NOTIFICATION_ACTIONS,
+  VoiceConnectionState,
+  VOICE_CONNECTION_ERROR,
 } from './types';
 import {
   READY,
@@ -42,6 +44,7 @@ import {
   MERCURY_DISCONNECTED_SUCCESS,
   METHODS,
   WELLNESS_BREAK_HANDLER,
+  DEFAULT_VOICE_CONNECTION_STATE,
 } from './constants';
 import {AGENT_STATE_AVAILABLE, AGENT_STATE_AVAILABLE_ID} from './services/config/constants';
 import {AGENT, RTD_SUBSCRIBE_API, SUBSCRIBE_API, WEB_RTC_PREFIX} from './services/constants';
@@ -49,11 +52,17 @@ import Services from './services';
 import WebexRequest from './services/core/WebexRequest';
 import LoggerProxy from './logger-proxy';
 import {StateChange, Logout, StateChangeSuccess, AGENT_EVENTS} from './services/agent/types';
-import {getErrorDetails, isRecord, isValidDialNumber} from './services/core/Utils';
+import {
+  getErrorDetails,
+  isRecord,
+  isValidDialNumber,
+  sanitizeForObservability,
+} from './services/core/Utils';
 import {
   Profile,
   WelcomeEvent,
   CC_EVENTS,
+  VOICE_CONNECTION_EVENTS,
   OutdialAniEntriesResponse,
   OutdialAniParams,
   Entity,
@@ -462,6 +471,10 @@ export default class ContactCenter extends WebexPlugin implements IContactCenter
       });
 
       this.webCallingService = new WebCallingService(this.$webex);
+      this.webCallingService.on(
+        VOICE_CONNECTION_EVENTS.STATE_CHANGE,
+        this.handleVoiceConnectionStateChange
+      );
       this.answerCallOnWebexService = new AnswerCallOnWebexService(this.$webex);
       this.webexCrossClientService = new WebexCrossClientService(this.$webex);
       this.wxAppTelephonyMercurySync = new WxAppTelephonyMercurySync(this.$webex);
@@ -499,6 +512,12 @@ export default class ContactCenter extends WebexPlugin implements IContactCenter
   private handleIncomingTask = (task: ITask) => {
     // @ts-ignore
     this.trigger(TASK_EVENTS.TASK_INCOMING, task);
+  };
+
+  private handleVoiceConnectionStateChange = (state: VoiceConnectionState): void => {
+    // WebexPlugin exposes `trigger` at runtime, though it is missing from its TypeScript types.
+    // @ts-ignore
+    this.trigger(VOICE_CONNECTION_EVENTS.STATE_CHANGE, state);
   };
 
   /**
@@ -1077,9 +1096,9 @@ export default class ContactCenter extends WebexPlugin implements IContactCenter
       }
 
       if (
-        this.agentConfig.webRtcEnabled &&
-        this.agentConfig.loginVoiceOptions.includes(LoginOption.BROWSER) &&
-        !this.isWebRTCRegistrationDisabled()
+        this.agentConfig.loginVoiceOptions.some((loginOption) =>
+          this.isBrowserVoiceRequired(loginOption)
+        )
       ) {
         try {
           await this.$webex.internal.mercury.connect();
@@ -1203,11 +1222,10 @@ export default class ContactCenter extends WebexPlugin implements IContactCenter
         },
       });
 
-      if (
-        this.agentConfig.webRtcEnabled &&
-        data.loginOption === LoginOption.BROWSER &&
-        !this.isWebRTCRegistrationDisabled()
-      ) {
+      this.webCallingService.setLoginOption(data.loginOption);
+      this.webCallingService.setBrowserVoiceRequired(this.isBrowserVoiceRequired(data.loginOption));
+
+      if (this.isBrowserVoiceRequired(data.loginOption)) {
         await this.webCallingService.registerWebCallingLine();
       } else if (
         this.agentConfig.webRtcEnabled &&
@@ -1238,7 +1256,6 @@ export default class ContactCenter extends WebexPlugin implements IContactCenter
         notifsTrackingId: resp.trackingId,
       };
 
-      this.webCallingService.setLoginOption(data.loginOption);
       if (this.agentConfig) {
         this.agentConfig.deviceType = data.loginOption;
         if (
@@ -1331,13 +1348,13 @@ export default class ContactCenter extends WebexPlugin implements IContactCenter
         METRIC_EVENT_NAMES.STATION_LOGOUT_SUCCESS,
         {
           ...MetricsManager.getCommonTrackingFieldForAQMResponse(resp),
-          logoutReason: data.logoutReason,
+          logoutReason: sanitizeForObservability(data.logoutReason),
         },
         ['behavioral', 'business', 'operational']
       );
 
       if (this.webCallingService) {
-        this.webCallingService.deregisterWebCallingLine();
+        await this.webCallingService.deregisterWebCallingLine();
       }
 
       await this.teardownWxAppLocalState();
@@ -1356,7 +1373,7 @@ export default class ContactCenter extends WebexPlugin implements IContactCenter
         METRIC_EVENT_NAMES.STATION_LOGOUT_FAILED,
         {
           ...MetricsManager.getCommonTrackingFieldForAQMResponseFailed(failure),
-          logoutReason: data.logoutReason,
+          logoutReason: sanitizeForObservability(data.logoutReason),
         },
         ['behavioral', 'business', 'operational']
       );
@@ -1434,6 +1451,20 @@ export default class ContactCenter extends WebexPlugin implements IContactCenter
         METRIC_EVENT_NAMES.AGENT_STATE_CHANGE_SUCCESS,
         METRIC_EVENT_NAMES.AGENT_STATE_CHANGE_FAILED,
       ]);
+      if (
+        data.state === AGENT_STATE_AVAILABLE &&
+        this.webCallingService?.isBrowserVoiceRequired() &&
+        !this.webCallingService.isVoiceReady()
+      ) {
+        const error = new Error(VOICE_CONNECTION_ERROR.NOT_READY) as GenericError;
+        error.details = {
+          type: 'SDK_VALIDATION_ERROR',
+          orgId: this.$webex.credentials.getOrgId(),
+          trackingId: EMPTY_STRING,
+          data: {reason: VOICE_CONNECTION_ERROR.NOT_READY},
+        };
+        throw error;
+      }
       const agentStatusResponse = await this.services.agent.stateChange({
         data: {...data, agentId: data.agentId || this.agentConfig.agentId},
       });
@@ -1447,7 +1478,7 @@ export default class ContactCenter extends WebexPlugin implements IContactCenter
           status: agentStatusResponse.data?.status,
           subStatus: agentStatusResponse.data?.subStatus,
           auxCodeId: data.auxCodeId,
-          lastStateChangeReason: data.lastStateChangeReason || EMPTY_STRING,
+          lastStateChangeReason: sanitizeForObservability(data.lastStateChangeReason),
         },
         ['behavioral', 'business', 'operational']
       );
@@ -1470,7 +1501,7 @@ export default class ContactCenter extends WebexPlugin implements IContactCenter
           ...MetricsManager.getCommonTrackingFieldForAQMResponseFailed(failure),
           state: data.state,
           auxCodeId: data.auxCodeId,
-          lastStateChangeReason: data.lastStateChangeReason || EMPTY_STRING,
+          lastStateChangeReason: sanitizeForObservability(data.lastStateChangeReason),
         },
         ['behavioral', 'business', 'operational']
       );
@@ -1551,6 +1582,27 @@ export default class ContactCenter extends WebexPlugin implements IContactCenter
   }
 
   /**
+   * Returns the current browser voice connection state.
+   * Subscribe to `voice:connectionStateChange` to receive updates. The snapshot keeps line
+   * registration separate from Mobius socket connectivity and does not represent the Contact
+   * Center WebSocket connection.
+   *
+   * @returns {VoiceConnectionState} Current browser voice status and underlying connection states
+   * @fires voice:connectionStateChange When browser voice availability changes
+   * @public
+   * @example
+   * ```typescript
+   * cc.on('voice:connectionStateChange', onVoiceStateChange);
+   * const state = cc.getVoiceConnectionState();
+   * ```
+   */
+  public getVoiceConnectionState(): VoiceConnectionState {
+    const state = this.webCallingService?.getVoiceConnectionState();
+
+    return state ?? {...DEFAULT_VOICE_CONNECTION_STATE};
+  }
+
+  /**
    * Processes incoming websocket messages and emits corresponding events
    * Handles various event types including agent state changes, login events,
    * and other agent-related notifications
@@ -1575,18 +1627,21 @@ export default class ContactCenter extends WebexPlugin implements IContactCenter
       return;
     }
 
-    LoggerProxy.log(`Received event: ${eventData?.data?.type ?? eventData.type}`, {
-      module: CC_FILE,
-      method: METHODS.HANDLE_WEBSOCKET_MESSAGE,
-    });
+    LoggerProxy.log(
+      `Received event: ${sanitizeForObservability(eventData?.data?.type ?? eventData.type)}`,
+      {
+        module: CC_FILE,
+        method: METHODS.HANDLE_WEBSOCKET_MESSAGE,
+      }
+    );
 
     // Emit metrics for all websocket events except keepalive and welcome
     const topLevelType = eventData.type;
     const nestedType = eventData?.data?.type;
     if (topLevelType !== CC_EVENTS.WELCOME && eventData.keepalive !== 'true') {
       const metricsPayload: Record<string, any> = {
-        ws_event_type: nestedType || topLevelType,
-        top_level_type: topLevelType,
+        ws_event_type: sanitizeForObservability(nestedType || topLevelType),
+        top_level_type: sanitizeForObservability(topLevelType),
         has_data: Boolean(eventData.data),
       };
       this.metricsManager.trackEvent(METRIC_EVENT_NAMES.WEBSOCKET_EVENT_RECEIVED, metricsPayload, [
@@ -1626,6 +1681,12 @@ export default class ContactCenter extends WebexPlugin implements IContactCenter
       case CC_EVENTS.AGENT_STATION_LOGIN_SUCCESS: {
         const {channelsMap, ...loginData} = eventData.data;
         this.updateWellnessSession(loginData.agentSessionId);
+        if (
+          loginData.deviceType === LoginOption.EXTENSION ||
+          loginData.deviceType === LoginOption.AGENT_DN
+        ) {
+          this.webCallingService.setBrowserVoiceRequired(false);
+        }
         const stationLoginData = {
           ...loginData,
           mmProfile: {
@@ -1700,6 +1761,20 @@ export default class ContactCenter extends WebexPlugin implements IContactCenter
    */
   private isWebRTCRegistrationDisabled(): boolean {
     return this.$config?.disableWebRTCRegistration === true;
+  }
+
+  /**
+   * Determines whether this local login should register a browser voice line.
+   * @param {LoginOption} loginOption Login device selected for this station login
+   * @returns {boolean} True when browser WebRTC registration is enabled
+   * @private
+   */
+  private isBrowserVoiceRequired(loginOption: LoginOption): boolean {
+    return (
+      loginOption === LoginOption.BROWSER &&
+      this.agentConfig?.webRtcEnabled === true &&
+      !this.isWebRTCRegistrationDisabled()
+    );
   }
 
   /**
@@ -2448,6 +2523,7 @@ export default class ContactCenter extends WebexPlugin implements IContactCenter
    */
   private async handleDeviceType(deviceType: LoginOption, dn: string): Promise<void> {
     this.webCallingService.setLoginOption(deviceType);
+    this.webCallingService.setBrowserVoiceRequired(this.isBrowserVoiceRequired(deviceType));
     this.agentConfig.deviceType = deviceType;
     switch (deviceType) {
       case LoginOption.BROWSER:
