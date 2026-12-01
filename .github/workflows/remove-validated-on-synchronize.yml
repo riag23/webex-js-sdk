@@ -85,7 +85,12 @@ jobs:
       # label this step leaves behind is what decides whether the push is tested.
       - name: Remove validated label from PR
         env:
-          KEEP_LABEL: ${{ steps.team.outputs.keep_label }}
+          # TEMPORARY FORK TESTING OVERRIDE - REVERT BEFORE MERGING UPSTREAM.
+          # A fork has no ORG_READ_TOKEN, so the team lookup above always fails
+          # and the label would always be removed. Forcing this to 'true' keeps
+          # the label regardless of membership.
+          # Original: ${{ steps.team.outputs.keep_label }}
+          KEEP_LABEL: 'true'
         uses: actions/github-script@v8
         with:
           script: |
