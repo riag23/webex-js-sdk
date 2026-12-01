@@ -1,8 +1,16 @@
 name: Pull Request CI
-run-name: ${{ github.actor }} is running Pull Request CI
+run-name: ${{ github.actor }} is running Pull Request CI for PR ${{ github.event.pull_request.number }}
 
 on:
   pull_request_target:
+    # Every trigger runs the same jobs in this workflow, so the check names are
+    # identical however CI was reached. Reporting them from a called workflow
+    # instead would prefix them with the caller's job name, and required status
+    # checks are AND-ed, so no branch protection setting can accept both the
+    # prefixed and the unprefixed set.
+    #
+    # unlabeled is deliberately absent: the validate job removes the validated
+    # label itself, so reacting to that event would retrigger this workflow.
     types: [opened, labeled, reopened, synchronize]
   workflow_dispatch:
 
@@ -19,6 +27,11 @@ env:
   WEBEX_CLIENT_SECRET: ${{ secrets.WEBEX_CLIENT_SECRET }}
 
 jobs:
+  # Owns both halves of the outcome: what the validated label ends up being, and
+  # whether the tests run. They cannot disagree, because the decision and the
+  # label write happen in one job with no API read-back in between. This job
+  # checks out nothing and uses no test secrets, so membership is settled before
+  # any pull request code executes.
   validate:
     name: Validate Pull Request
     runs-on: ubuntu-latest
@@ -28,114 +41,236 @@ jobs:
       actions: read
       pull-requests: read
 
+    # Only this job may touch the label. Every job below it checks out untrusted
+    # fork code and gets contents: read and nothing more.
+    permissions:
+      pull-requests: write
+
     steps:
-      - name: Validate Labels
+      # Reduces the event to one decision so no later step re-derives it:
+      #   run        - trusted, start the tests
+      #   block      - not validated, fail now and start nothing
+      #   check-team - a push onto an already-validated fork branch; only the
+      #                membership lookup below can say whether the label survives
+      - id: scope
+        name: Classify Pull Request
         uses: actions/github-script@v8
         with:
           script: |
-            // Owns the decision about whether a push keeps its validated label.
-            const LABEL_WORKFLOW = 'remove-validated-on-synchronize.yml';
-            const POLL_INTERVAL_MS = 10 * 1000;
-            const TIMEOUT_MS = 2 * 60 * 1000;
+            // ================= TEMPORARY SELF-TEST SCAFFOLD =================
+            // REVERT BEFORE MERGING. A pull request raised inside a personal
+            // fork has head.repo === base.repo, so the base-repository
+            // short-circuit below returns 'run' and the synchronize path is
+            // never reachable. Forcing the fork path makes it testable.
+            //
+            // Guarded on the owner, so this cannot weaken the gate on
+            // webex/webex-js-sdk even if it is merged by mistake.
+            const SELF_TEST = context.repo.owner !== 'webex';
 
-            const {owner, repo} = context.repo;
-            const pullRequest = context.payload.pull_request;
-
-            // workflow_dispatch carries no pull request, so there is no label to read.
-            if (!pullRequest) {
-              core.info('No pull request in the payload; nothing to validate.');
-
-              return;
+            if (SELF_TEST) {
+              core.warning(
+                `SELF-TEST SCAFFOLD ACTIVE on ${context.repo.owner}/${context.repo.repo}: ` +
+                  'treating this pull request as if it came from a fork.'
+              );
             }
+            // ===============================================================
 
-            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+            // Decided in one expression so no early return can leave the output
+            // unset, which the steps below would read as neither decision.
+            const decision = (() => {
+              const pullRequest = context.payload.pull_request;
 
-            const hasValidatedLabel = (labels) => labels.some(({name}) => name === 'validated');
+              // workflow_dispatch carries no pull request, so there is no label
+              // to read and nothing to gate on.
+              if (!pullRequest) {
+                core.info('No pull request in the payload; nothing to validate.');
 
-            // A synchronize payload lists the labels as they were before the push,
-            // so it cannot say whether the push itself is validated. Only
-            // LABEL_WORKFLOW can, and it runs alongside this job, so wait for the
-            // run covering this exact commit and then read the label back.
-            const validatedAfterPush = async () => {
-              const deadline = Date.now() + TIMEOUT_MS;
-
-              while (Date.now() < deadline) {
-                const {data} = await github.rest.actions.listWorkflowRuns({
-                  owner,
-                  repo,
-                  workflow_id: LABEL_WORKFLOW,
-                  head_sha: pullRequest.head.sha,
-                });
-
-                // A force-push back onto an earlier head gives two pushes the same
-                // sha, so this filter is not unique; the newest run saw this push.
-                const [run] = data.workflow_runs.sort(
-                  (a, b) => new Date(b.created_at) - new Date(a.created_at)
-                );
-
-                if (run?.status === 'completed') {
-                  // It drops the label on every path it treats as untrusted, so a
-                  // surviving label only means anything once the run has succeeded.
-                  if (run.conclusion !== 'success') {
-                    core.warning(`${run.html_url} ended as ${run.conclusion}, so the label state is unknown.`);
-
-                    return false;
-                  }
-
-                  const {data: current} = await github.rest.pulls.get({
-                    owner,
-                    repo,
-                    pull_number: pullRequest.number,
-                  });
-
-                  return hasValidatedLabel(current.labels);
-                }
-
-                core.info(
-                  run
-                    ? `Waiting for ${run.html_url} (${run.status}).`
-                    : `Waiting for a ${LABEL_WORKFLOW} run on ${pullRequest.head.sha}.`
-                );
-
-                await sleep(POLL_INTERVAL_MS);
+                return 'run';
               }
 
-              core.warning(`${LABEL_WORKFLOW} reached no decision within ${TIMEOUT_MS / 60000} minutes.`);
+              // Pushing to a branch on the base repository already requires
+              // write access, so it needs no label. head.repo is null once a
+              // fork is deleted, which is never the base repository.
+              // SELF_TEST suppresses this branch; see the scaffold above.
+              if (!SELF_TEST && pullRequest.head.repo?.full_name === pullRequest.base.repo.full_name) {
+                core.info('Pull request branch is on the base repository.');
 
-              return false;
+                return 'run';
+              }
+
+              const validated = pullRequest.labels.some(({name}) => name === 'validated');
+
+              // A synchronize payload lists the labels as they were before the
+              // push, so a label here only proves the previous head was
+              // validated. Absent then means absent now, because nothing adds
+              // it automatically; present means the pusher decides.
+              if (context.payload.action === 'synchronize') {
+                core.info(
+                  validated
+                    ? 'Push onto a validated fork branch; checking who pushed.'
+                    : 'Push onto a fork branch with no validated label.'
+                );
+
+                return validated ? 'check-team' : 'block';
+              }
+
+              core.info(
+                validated
+                  ? 'Pull request carries the validated label.'
+                  : 'Pull request has no validated label.'
+              );
+
+              return validated ? 'run' : 'block';
+            })();
+
+            core.setOutput('decision', decision);
+
+            // Both steps below are gated on check-team, so failing here skips
+            // them without relying on how a failed step propagates.
+            if (decision === 'block') {
+              core.setFailed('Pull request is not validated; add the validated label to run the tests.');
+            }
+
+      # The label survives a push only when the GitHub actor behind it is an
+      # active @webex/web-sdk member. The PR author is deliberately not
+      # consulted: a non-member push is already caught here, so requiring the
+      # author too would add no protection and would force revalidation whenever
+      # a maintainer pushes to a contributor's branch. Commit metadata is
+      # spoofable, the actor is not. GITHUB_TOKEN cannot read team membership,
+      # hence ORG_READ_TOKEN.
+      - id: team
+        name: Check web-sdk Team Membership
+        if: steps.scope.outputs.decision == 'check-team'
+        # Load-bearing. Without it an inconclusive lookup fails the job before
+        # the removal below runs, which would leave the stale label in place.
+        # Failing soft here falls through to removal, the safe direction.
+        continue-on-error: true
+        uses: actions/github-script@v8
+        with:
+          # TEMPORARY SELF-TEST SCAFFOLD -- REVERT BEFORE MERGING. Restore this
+          # to ${{ secrets.ORG_READ_TOKEN }}. The fallback exists only because
+          # the secret is undefined on a personal fork, and github-script treats
+          # github-token as required, so the step would fail to start before the
+          # override below could run.
+          github-token: ${{ secrets.ORG_READ_TOKEN || github.token }}
+          script: |
+            // ================= TEMPORARY SELF-TEST SCAFFOLD =================
+            // REVERT BEFORE MERGING. ORG_READ_TOKEN does not exist on a
+            // personal fork and @webex/web-sdk is not readable from one, so the
+            // real lookup cannot run. Report a verdict directly instead.
+            //
+            // Flip SELF_TEST_KEEP_LABEL to false to exercise the removal path.
+            //
+            // Guarded on the owner, so this cannot weaken the gate on
+            // webex/webex-js-sdk even if it is merged by mistake.
+            const SELF_TEST_KEEP_LABEL = true;
+
+            if (context.repo.owner !== 'webex') {
+              core.warning(
+                'SELF-TEST SCAFFOLD ACTIVE: skipping the @webex/web-sdk lookup and reporting the pusher as ' +
+                  `${SELF_TEST_KEEP_LABEL ? 'an active member' : 'a non-member'}.`
+              );
+              core.setOutput('keep_label', SELF_TEST_KEEP_LABEL);
+
+              return;
+            }
+            // ===============================================================
+
+            const org = 'webex';
+            const team_slug = 'web-sdk';
+
+            // A membership 404 only means "not a member" if the token can read
+            // the team at all; without this, lost access would silently report
+            // every user as a non-member.
+            try {
+              await github.rest.teams.getByName({org, team_slug});
+            } catch (error) {
+              core.setFailed(
+                `Cannot read @${org}/${team_slug} (${error.status} ${error.message}); ` +
+                  'a membership 404 would be indistinguishable from missing access.'
+              );
+
+              return;
+            }
+
+            // 'active' for members, 'pending' for invited, 404 for everyone
+            // else including bots. Other failures stay 'unknown' so an outage is
+            // never mistaken for a confirmed non-member.
+            const membershipState = async (username) => {
+              try {
+                const {data} = await github.rest.teams.getMembershipForUserInOrg({
+                  org,
+                  team_slug,
+                  username,
+                });
+
+                return data.state;
+              } catch (error) {
+                if (error.status === 404) {
+                  return 'none';
+                }
+
+                core.warning(`Lookup for ${username} failed: ${error.status} ${error.message}`);
+
+                return 'unknown';
+              }
             };
 
-            // TEMPORARY FORK TESTING OVERRIDE - REVERT BEFORE MERGING UPSTREAM.
-            // A test PR raised inside a fork has its head branch on the base
-            // repository, so this shortcut would run the tests without ever
-            // consulting the label and the gate below would never be exercised.
-            // Disabled so every PR takes the label path.
-            //
-            // Pushing to a branch on the base repository already requires write
-            // access, so it needs no label and never has to wait for one. head.repo
-            // is null once a fork is deleted, which is never the base repository.
-            if (false && pullRequest.head.repo?.full_name === pullRequest.base.repo.full_name) {
-              core.info('Pull request branch is on the base repository; running tests.');
+            const actor = context.payload.sender.login;
+            const actorState = await membershipState(actor);
+
+            core.info(`Push by ${actor}; @${org}/${team_slug} membership: ${actorState}`);
+
+            core.setOutput('keep_label', actorState === 'active');
+
+      - name: Apply Label Decision
+        if: steps.scope.outputs.decision == 'check-team'
+        env:
+          KEEP_LABEL: ${{ steps.team.outputs.keep_label }}
+        uses: actions/github-script@v8
+        with:
+          script: |
+            // Unset whenever the lookup above reached no verdict, so every
+            // uncertain case lands on removal.
+            if (process.env.KEEP_LABEL === 'true') {
+              core.info('Push came from an active member of @webex/web-sdk; keeping the label and running the tests.');
 
               return;
             }
 
-            const validated = context.payload.action === 'synchronize'
-              ? await validatedAfterPush()
-              : hasValidatedLabel(pullRequest.labels);
+            const {owner, repo} = context.repo;
 
-            if (!validated) {
-              core.setFailed('Pull request is not validated; add the validated label to run the tests.');
+            try {
+              await github.rest.issues.removeLabel({
+                owner,
+                repo,
+                issue_number: context.payload.pull_request.number,
+                name: 'validated',
+              });
 
-              return;
+              core.info('Removed the validated label after an untrusted push.');
+            } catch (error) {
+              // Already gone is the state this step wanted. Anything else left
+              // the label in place, so it must not reach the message below,
+              // which says the pull request is no longer validated.
+              if (error.status !== 404) {
+                core.setFailed(`Failed to remove the validated label: ${error.status} ${error.message}`);
+
+                return;
+              }
+
+              core.info('The validated label was already removed.');
             }
 
-            core.info('Pull request is validated; running tests.');
+            core.setFailed('Push is not from an active member of @webex/web-sdk; re-add the validated label to run the tests.');
 
   generate-package-matrix:
     name: Determine Changed Packages
     needs: validate
     runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
 
     outputs:
       changed: ${{ steps.generate-package-matrix-changed.outputs.changed }}
@@ -194,6 +329,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
+    permissions:
+      contents: read
+
     steps:
       - name: Checkout Project
         uses: actions/checkout@v6
@@ -247,6 +385,9 @@ jobs:
     needs: generate-package-matrix
     runs-on: ubuntu-latest
 
+    permissions:
+      contents: read
+
     steps:
       - name: Checkout Project
         uses: actions/checkout@v6
@@ -293,6 +434,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
+    permissions:
+      contents: read
+
     steps:
       - name: Checkout Project
         uses: actions/checkout@v6
@@ -338,6 +482,9 @@ jobs:
     needs: generate-package-matrix
     runs-on: ubuntu-latest
 
+    permissions:
+      contents: read
+
     steps:
       - name: Checkout Project
         uses: actions/checkout@v6
@@ -381,6 +528,9 @@ jobs:
     name: Test - Syntax
     needs: generate-package-matrix
     runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout Project
@@ -428,6 +578,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
+    permissions:
+      contents: read
+
     steps:
       - name: Checkout Project
         uses: actions/checkout@v6
@@ -471,6 +624,8 @@ jobs:
     name: Test - E2E
     needs: validate
     if: contains(github.event.pull_request.labels.*.name, 'test_e2e')
+    permissions:
+      contents: read
     uses: ./.github/workflows/e2e.yml
     with:
       ref: ${{ github.event.pull_request.head.sha }}
