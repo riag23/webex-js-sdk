@@ -1,24 +1,17 @@
 name: Remove Validated Label On New Push
-run-name: Remove validated label for PR #${{ github.event.pull_request.number }}
+run-name: 'Remove validated label for PR #${{ github.event.pull_request.number }}'
 
 on:
   pull_request_target:
     types: [synchronize]
 
 permissions:
-  # A called workflow's token can only narrow the caller's, so the CI jobs below
-  # get these and nothing more. contents: read is for actions/checkout.
-  contents: read
   pull-requests: write
 
 jobs:
   remove-validated-label:
     name: Remove reusable validated label
     runs-on: ubuntu-latest
-    outputs:
-      # From the step that acts on the label, not recomputed, so CI can only run
-      # on a push that actually kept its validation.
-      keep_label: ${{ steps.label.outputs.keep_label }}
     steps:
       # The label survives a push only when the GitHub actor behind it is an
       # active @webex/web-sdk member. The PR author is deliberately not
@@ -88,8 +81,9 @@ jobs:
               core.setFailed('Membership lookup was inconclusive; removing the validated label as the safe default.');
             }
 
+      # Pull Request CI waits on this run before reading the label back, so the
+      # label this step leaves behind is what decides whether the push is tested.
       - name: Remove validated label from PR
-        id: label
         env:
           KEEP_LABEL: ${{ steps.team.outputs.keep_label }}
         uses: actions/github-script@v8
@@ -99,42 +93,28 @@ jobs:
             const repo = context.repo.repo;
             const pull_number = context.payload.pull_request.number;
 
-            // Output is written once at the end so no early return can leave it unset. 
-            const keptLabel = async () => {
-              const labels = context.payload.pull_request.labels.map((label) => label.name);
-              if (!labels.includes('validated')) {
-                core.info('No validated label found; skipping.');
-                return false;
-              }
+            const labels = context.payload.pull_request.labels.map((label) => label.name);
+            if (!labels.includes('validated')) {
+              core.info('No validated label found; skipping.');
 
-              if (process.env.KEEP_LABEL === 'true') {
-                core.info('Push came from an active member of @webex/web-sdk; keeping the validated label.');
-                return true;
-              }
+              return;
+            }
 
-              try {
-                await github.rest.issues.removeLabel({
-                  owner,
-                  repo,
-                  issue_number: pull_number,
-                  name: 'validated',
-                });
+            if (process.env.KEEP_LABEL === 'true') {
+              core.info('Push came from an active member of @webex/web-sdk; keeping the validated label.');
 
-                core.info('Removed validated label after synchronize event.');
-              } catch (error) {
-                core.setFailed(`Failed to remove validated label: ${error.message}`);
-              }
+              return;
+            }
 
-              return false;
-            };
+            try {
+              await github.rest.issues.removeLabel({
+                owner,
+                repo,
+                issue_number: pull_number,
+                name: 'validated',
+              });
 
-            core.setOutput('keep_label', await keptLabel());
-
-  # Keeping the label fires no labeled event, so nothing else would test the new
-  # commits. The called workflow reads this run's pull_request_target payload.
-  pull-request-ci:
-    name: Pull Request CI
-    needs: remove-validated-label
-    if: needs.remove-validated-label.outputs.keep_label == 'true'
-    uses: ./.github/workflows/pull-request.yml
-    secrets: inherit
+              core.info('Removed validated label after synchronize event.');
+            } catch (error) {
+              core.setFailed(`Failed to remove validated label: ${error.message}`);
+            }

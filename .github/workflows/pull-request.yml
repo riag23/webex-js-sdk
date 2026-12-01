@@ -3,20 +3,11 @@ run-name: ${{ github.actor }} is running Pull Request CI
 
 on:
   pull_request_target:
-    types: [opened, labeled, reopened]
-  # Called by remove-validated-on-synchronize.yml, which gates on the push being
-  # trusted. synchronize is absent above because its payload still carries the
-  # pre-push label, so trusting it here would run CI with secrets too early.
-  workflow_call:
+    types: [opened, labeled, reopened, synchronize]
   workflow_dispatch:
 
 concurrency:
-  # Under workflow_call the github context belongs to the caller, so
-  # github.workflow here would read "Remove Validated Label On New Push" and put
-  # push-triggered runs in a different group from label-triggered ones. Both
-  # paths test the same PR, so they must share a group for cancel-in-progress to
-  # stop a superseded run. A fixed prefix is the only value both paths agree on.
-  group: pull-request-ci-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -31,28 +22,109 @@ jobs:
   validate:
     name: Validate Pull Request
     runs-on: ubuntu-latest
+    # Both API calls below are reads, so this job cannot alter the pull request
+    # it is gating.
+    permissions:
+      actions: read
+      pull-requests: read
 
     steps:
       - name: Validate Labels
-        run: |
-          HEAD_REPO=${{ github.event.pull_request.head.repo.full_name }}
-          BASE_REPO=${{ github.event.pull_request.base.repo.full_name }}
-          FROM_BASE=0; [ "$HEAD_REPO" == "$BASE_REPO" ] && FROM_BASE=1
+        uses: actions/github-script@v8
+        with:
+          script: |
+            // Owns the decision about whether a push keeps its validated label.
+            const LABEL_WORKFLOW = 'remove-validated-on-synchronize.yml';
+            const POLL_INTERVAL_MS = 10 * 1000;
+            const TIMEOUT_MS = 2 * 60 * 1000;
 
-          HAS_VALIDATED_LABEL=${{ contains(github.event.pull_request.labels.*.name, 'validated') }}
-          VALIDATED=0; [ "$HAS_VALIDATED_LABEL" == "true" ] && VALIDATED=1
+            const {owner, repo} = context.repo;
+            const pullRequest = context.payload.pull_request;
 
-          echo from base $FROM_BASE
-          echo validated $VALIDATED
+            // workflow_dispatch carries no pull request, so there is no label to read.
+            if (!pullRequest) {
+              core.info('No pull request in the payload; nothing to validate.');
 
-          if [[ $FROM_BASE == 1 || $VALIDATED == 1 ]]
-          then
-            echo 'pull request is validated, running tests'
-            exit 0
-          else
-            echo 'pull request is not validated, exiting'
-            exit 1
-          fi
+              return;
+            }
+
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+            const hasValidatedLabel = (labels) => labels.some(({name}) => name === 'validated');
+
+            // A synchronize payload lists the labels as they were before the push,
+            // so it cannot say whether the push itself is validated. Only
+            // LABEL_WORKFLOW can, and it runs alongside this job, so wait for the
+            // run covering this exact commit and then read the label back.
+            const validatedAfterPush = async () => {
+              const deadline = Date.now() + TIMEOUT_MS;
+
+              while (Date.now() < deadline) {
+                const {data} = await github.rest.actions.listWorkflowRuns({
+                  owner,
+                  repo,
+                  workflow_id: LABEL_WORKFLOW,
+                  head_sha: pullRequest.head.sha,
+                });
+
+                // A force-push back onto an earlier head gives two pushes the same
+                // sha, so this filter is not unique; the newest run saw this push.
+                const [run] = data.workflow_runs.sort(
+                  (a, b) => new Date(b.created_at) - new Date(a.created_at)
+                );
+
+                if (run?.status === 'completed') {
+                  // It drops the label on every path it treats as untrusted, so a
+                  // surviving label only means anything once the run has succeeded.
+                  if (run.conclusion !== 'success') {
+                    core.warning(`${run.html_url} ended as ${run.conclusion}, so the label state is unknown.`);
+
+                    return false;
+                  }
+
+                  const {data: current} = await github.rest.pulls.get({
+                    owner,
+                    repo,
+                    pull_number: pullRequest.number,
+                  });
+
+                  return hasValidatedLabel(current.labels);
+                }
+
+                core.info(
+                  run
+                    ? `Waiting for ${run.html_url} (${run.status}).`
+                    : `Waiting for a ${LABEL_WORKFLOW} run on ${pullRequest.head.sha}.`
+                );
+
+                await sleep(POLL_INTERVAL_MS);
+              }
+
+              core.warning(`${LABEL_WORKFLOW} reached no decision within ${TIMEOUT_MS / 60000} minutes.`);
+
+              return false;
+            };
+
+            // Pushing to a branch on the base repository already requires write
+            // access, so it needs no label and never has to wait for one. head.repo
+            // is null once a fork is deleted, which is never the base repository.
+            if (pullRequest.head.repo?.full_name === pullRequest.base.repo.full_name) {
+              core.info('Pull request branch is on the base repository; running tests.');
+
+              return;
+            }
+
+            const validated = context.payload.action === 'synchronize'
+              ? await validatedAfterPush()
+              : hasValidatedLabel(pullRequest.labels);
+
+            if (!validated) {
+              core.setFailed('Pull request is not validated; add the validated label to run the tests.');
+
+              return;
+            }
+
+            core.info('Pull request is validated; running tests.');
 
   generate-package-matrix:
     name: Determine Changed Packages
