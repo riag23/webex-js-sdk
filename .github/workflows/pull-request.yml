@@ -105,10 +105,16 @@ jobs:
               return false;
             };
 
+            // TEMPORARY FORK TESTING OVERRIDE - REVERT BEFORE MERGING UPSTREAM.
+            // A test PR raised inside a fork has its head branch on the base
+            // repository, so this shortcut would run the tests without ever
+            // consulting the label and the gate below would never be exercised.
+            // Disabled so every PR takes the label path.
+            //
             // Pushing to a branch on the base repository already requires write
             // access, so it needs no label and never has to wait for one. head.repo
             // is null once a fork is deleted, which is never the base repository.
-            if (pullRequest.head.repo?.full_name === pullRequest.base.repo.full_name) {
+            if (false && pullRequest.head.repo?.full_name === pullRequest.base.repo.full_name) {
               core.info('Pull request branch is on the base repository; running tests.');
 
               return;
