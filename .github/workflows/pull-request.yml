@@ -46,6 +46,12 @@ jobs:
     env:
       APPROVAL_CONTEXT: pr-validation/approved-head
 
+    # Every job below gates on this instead of on this job failing, so an
+    # unapproved head leaves them skipped while this check still reports green.
+    # 'run' never reaches the step that sets it, hence the first clause.
+    outputs:
+      approved: ${{ steps.scope.outputs.decision == 'run' || steps.apply.outputs.approved == 'true' }}
+
     steps:
       # Reduces the event to one decision so no later step re-derives it:
       #   run        - the head is approved already, or needs no approval
@@ -214,7 +220,8 @@ jobs:
       # membership verdict as in-memory values from the steps above, so there is
       # no window between deciding and acting and no API read-back that could
       # disagree.
-      - name: Apply Validation Decision
+      - id: apply
+        name: Apply Validation Decision
         if: steps.scope.outputs.decision != 'run'
         env:
           DECISION: ${{ steps.scope.outputs.decision }}
@@ -247,6 +254,7 @@ jobs:
               });
 
               core.info(`Recorded approval for ${pullRequest.head.sha}.`);
+              core.setOutput('approved', 'true');
 
               return;
             }
@@ -272,27 +280,38 @@ jobs:
               }
             }
 
-            // A lookup that reached no verdict blocks exactly like a non-member
-            // push, but must not be reported as one: the cause is above, in the
-            // membership step, and has nothing to do with who pushed.
-            const reason = () => {
-              if (decision !== 'check-team') {
-                return 'This commit is not approved for CI.';
-              }
+            core.setOutput('approved', 'false');
 
-              const actor = context.payload.sender.login;
-              const confirmed = ['active', 'pending', 'none'].includes(process.env.MEMBERSHIP);
+            const actor = context.payload.sender.login;
+            const confirmed = ['active', 'pending', 'none'].includes(process.env.MEMBERSHIP);
 
-              return confirmed
+            // A lookup that reached no verdict is an outage, not a statement
+            // about the pusher, so it is the one unapproved path that still
+            // fails: nobody can act on it from the pull request, and it would
+            // otherwise be indistinguishable from an ordinary non-member push.
+            if (decision === 'check-team' && !confirmed) {
+              core.setFailed(
+                `Could not confirm @webex/web-sdk membership for ${actor}; see the step above for the cause.`
+              );
+
+              return;
+            }
+
+            // An unapproved head is an ordinary outcome awaiting a maintainer,
+            // not a fault, so it is reported without failing the check. The
+            // approved output above is what actually keeps the tests from
+            // running.
+            const reason =
+              decision === 'check-team'
                 ? `Push by ${actor} is not from an active member of @webex/web-sdk.`
-                : `Could not confirm @webex/web-sdk membership for ${actor}; see the step above for the cause.`;
-            };
+                : 'This commit is not approved for CI.';
 
-            core.setFailed(`${reason()} Add the validated label to approve this commit.`);
+            core.notice(`${reason} Tests will not run. Add the validated label to approve this commit.`);
 
   generate-package-matrix:
     name: Determine Changed Packages
     needs: validate
+    if: needs.validate.outputs.approved == 'true'
     runs-on: ubuntu-latest
 
     permissions:
@@ -649,7 +668,7 @@ jobs:
   test-e2e:
     name: Test - E2E
     needs: validate
-    if: contains(github.event.pull_request.labels.*.name, 'test_e2e')
+    if: needs.validate.outputs.approved == 'true' && contains(github.event.pull_request.labels.*.name, 'test_e2e')
     permissions:
       contents: read
     uses: ./.github/workflows/e2e.yml
