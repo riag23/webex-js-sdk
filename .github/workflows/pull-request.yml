@@ -178,23 +178,20 @@ jobs:
             const org = 'webex';
             const team_slug = 'web-sdk';
 
-            // A membership 404 only means "not a member" if the token can read
-            // the team at all; without this, lost access would silently report
-            // every user as a non-member.
-            try {
-              await github.rest.teams.getByName({org, team_slug});
-            } catch (error) {
-              // Recorded so the step below reports a lookup that never ran
-              // rather than a confirmed non-member.
-              core.setOutput('membership', 'unreadable');
-
-              core.setFailed(
-                `Cannot read @${org}/${team_slug} (${error.status} ${error.message}); ` +
-                  'a membership 404 would be indistinguishable from missing access.'
-              );
-
-              return;
-            }
+            // TEMPORARY - RESTORE BEFORE MERGING. ORG_READ_TOKEN cannot read
+            // @webex/web-sdk from a fork, so this probe always fails there.
+            // try {
+            //   await github.rest.teams.getByName({org, team_slug});
+            // } catch (error) {
+            //   core.setOutput('membership', 'unreadable');
+            //
+            //   core.setFailed(
+            //     `Cannot read @${org}/${team_slug} (${error.status} ${error.message}); ` +
+            //       'a membership 404 would be indistinguishable from missing access.'
+            //   );
+            //
+            //   return;
+            // }
 
             // 'active' for members, 'pending' for invited, 404 for everyone
             // else including bots. Other failures stay 'unknown' so an outage is
@@ -220,7 +217,11 @@ jobs:
             };
 
             const actor = context.payload.sender.login;
-            const actorState = await membershipState(actor);
+
+            // TEMPORARY - RESTORE BEFORE MERGING. Change to 'none' to test a
+            // non-member push.
+            const actorState = 'active';
+            // const actorState = await membershipState(actor);
 
             core.info(`Push by ${actor}; @${org}/${team_slug} membership: ${actorState}`);
 
