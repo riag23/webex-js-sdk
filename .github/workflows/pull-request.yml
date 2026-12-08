@@ -104,11 +104,14 @@ jobs:
               // Pushing to a branch on the base repository already requires
               // write access, so it needs no approval. head.repo is null once a
               // fork is deleted, which is never the base repository.
-              if (pullRequest.head.repo?.full_name === pullRequest.base.repo.full_name) {
-                core.info('Pull request branch is on the base repository.');
-
-                return 'run';
-              }
+              // TEMPORARY - RESTORE BEFORE MERGING. A pull request inside a
+              // fork has head.repo === base.repo, so this returns 'run' and no
+              // fork path can be tested.
+              // if (pullRequest.head.repo?.full_name === pullRequest.base.repo.full_name) {
+              //   core.info('Pull request branch is on the base repository.');
+              //
+              //   return 'run';
+              // }
 
               // The only question that matters, and the only one a stale label
               // cannot answer wrongly: has this exact commit been approved?
